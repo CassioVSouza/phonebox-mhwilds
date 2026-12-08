@@ -1,0 +1,8 @@
+# generated on each user's machine from their own game files; never commit
+build/
+dist/
+# local state
+bridge/trail.json
+bridge/phonebox-settings-backup-*.json
+__pycache__/
+*.pyc

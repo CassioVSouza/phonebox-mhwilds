@@ -1,0 +1,248 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<style>html,body{margin:0;height:100%;background:#0b0f14;overflow:hidden;overscroll-behavior:none}canvas{width:100%;height:100%;display:block;touch-action:none;user-select:none;-webkit-user-select:none}</style>
+<canvas id="c"></canvas>
+<script>
+/*ICONS*/
+/*AREAS*/
+/*MAPIMG*/
+/*POI*/
+const MIMG={};function mapimg(st){const e=MAPIMG[st];if(!e)return null;if(!MIMG[st]){const i=new Image();i.onerror=()=>{};i.src=e.u;MIMG[st]=i;}const o=MIMG[st];return (o.complete&&o.naturalWidth>0)?o:null;}
+const IMG={};function icon(k){if(!ICONS[k])return null;if(!IMG[k]){const i=new Image();i.onerror=()=>{};i.src=ICONS[k];IMG[k]=i;}const o=IMG[k];return (o.complete&&o.naturalWidth>0)?o:null;}
+const MIRROR = 1;      // set to -1 if left/right look swapped (radar)
+const RANGE = 150;     // radar radius in metres at zoom 1
+let MODE = 'radar';    // 'radar' = follows you, facing up; 'map' = whole stage, north up
+const VIEW = { radar:{z:1,px:0,py:0}, map:{z:1,px:0,py:0} };   // zoom + pan (screen px) per mode
+const c = document.getElementById('c'), g = c.getContext('2d');
+let S = null, RAW = null, T = null, DPR = 1, FPS = 0, lastT = 0;
+function val(d, key){
+  const p = d && (d.push || d); const q = p && (p.items || p.values || p); const e = q && q[key];
+  const v = e && (e.data ? e.data.value : (e.value !== undefined ? e.value : e));
+  return typeof v === 'string' ? JSON.parse(v) : v;
+}
+function parse(d){ try{ const s = val(d,'mhw'); if(s) RAW = s; }catch(_){} try{ const t = val(d,'mhwtrail'); if(t) T = t; }catch(_){} }
+phonebox.on('push', parse); parse(phonebox.data);
+
+
+// ---- smoothing: samples arrive ~10x/s; glide the drawn state toward them every frame ----
+function lerpArr(a,b,k){ return a.map((v,i)=>v+(b[i]-v)*k); }
+function blendList(oldL, newL, k){
+  const prev = new Map((oldL||[]).map(m=>[m.id,m]));
+  return (newL||[]).map(m=>{ const o = prev.get(m.id); if(!o || Math.hypot(o.pos[0]-m.pos[0],o.pos[2]-m.pos[2])>60) return m; return Object.assign({},m,{pos:lerpArr(o.pos,m.pos,k)}); });
+}
+function smoothCam(old, raw, k){ if(!raw || !raw.axisz) return raw; const sg = OPT.camflip ? 1 : -1, f = [sg*raw.axisz[0], sg*raw.axisz[1]]; let r = (old && old.fwd) ? lerpArr(old.fwd, f, k) : f; const l = Math.hypot(r[0],r[1])||1; return {axisz:raw.axisz, fwd:[r[0]/l, r[1]/l]}; }
+function smooth(dt){
+  const k = 1-Math.exp(-dt*16);
+  if(!S || S.stage!==RAW.stage || !S.player || !RAW.player || Math.hypot(S.player.pos[0]-RAW.player.pos[0],S.player.pos[2]-RAW.player.pos[2])>60){ S = JSON.parse(JSON.stringify(RAW)); return; }
+  const pl = { pos: lerpArr(S.player.pos, RAW.player.pos, k), yaw: RAW.player.yaw };
+  if(RAW.player.fwd){ const f0 = S.player.fwd || RAW.player.fwd; let f = lerpArr(f0, RAW.player.fwd, k); const l = Math.hypot(f[0],f[1])||1; pl.fwd = [f[0]/l, f[1]/l]; }
+  S = { stage: RAW.stage, player: pl, monsters: blendList(S.monsters, RAW.monsters, k), small: RAW.small ? blendList(S.small, RAW.small, k) : null, quest: RAW.quest, cam: smoothCam(S.cam, RAW.cam, k) };
+}
+
+function rotFwd(){ if(OPT.rot==='camera' && S.cam && S.cam.fwd) return S.cam.fwd; return facing(); }
+function facing(){
+  let fx, fz;
+  if (S.player.fwd) { fx = S.player.fwd[0]; fz = S.player.fwd[1]; const l = Math.hypot(fx,fz)||1; fx/=l; fz/=l; }
+  else { const y = S.player.yaw||0; fx = Math.sin(y); fz = Math.cos(y); }
+  return [fx,fz];
+}
+function monsterIcon(m, x, y, edge){
+  if(m.target){   // quest target: pulsing gold ring behind a bigger icon
+    const ph = (performance.now()%1400)/1400, r = 20 + ph*8;
+    g.save(); g.strokeStyle='rgba(255,208,64,'+(1-ph).toFixed(2)+')'; g.lineWidth=3; g.beginPath(); g.arc(x,y,r,0,7); g.stroke();
+    g.strokeStyle='#ffd040'; g.lineWidth=2.5; g.fillStyle='rgba(255,208,64,.18)'; g.beginPath(); g.arc(x,y,19,0,7); g.fill(); g.stroke(); g.restore();
+  }
+  const im = icon(m.em), sz = m.target ? 32 : 28;
+  if(im){ g.globalAlpha = edge?0.6:1; try{ g.drawImage(im,x-sz/2,y-sz/2,sz,sz); }catch(_){ g.fillStyle='#f55'; g.beginPath(); g.arc(x,y,6,0,7); g.fill(); } g.globalAlpha=1; }
+  else { g.fillStyle = edge?'#a55':'#f55'; g.beginPath(); g.arc(x,y,6,0,7); g.fill(); }
+}
+
+const PIMG={};function poiicon(k){const u=POIICON[k];if(!u)return null;if(!PIMG[k]){const i=new Image();i.onerror=()=>{};i.src=u;PIMG[k]=i;}const o=PIMG[k];return (o.complete&&o.naturalWidth>0)?o:null;}
+const LAYER_DEF = [ ['trail','Player tracks','#7cf'], ['camp','Camps','#fc4'], ['gather','Gathering','#8d6'], ['slinger','Slinger','#6cf'], ['hazard','Hazards','#f84'], ['life','Endemic life','#c9f'], ['small','Small monsters','#f77'] ];
+const LAYER = {trail:true,camp:true,gather:true,slinger:false,hazard:false,life:false,small:true};
+let LAYERS_OPEN = false;
+try{ const s = JSON.parse(localStorage.getItem('mhwLayers')||'null'); if(s) Object.assign(LAYER,s); }catch(_){}
+const OPT = {rot:'camera', camflip:false, cammirror:true};   // what the radar turns with: 'player' (body heading) or 'camera'
+try{ const o = JSON.parse(localStorage.getItem('mhwOpts4')||'null'); if(o) Object.assign(OPT,o); }catch(_){}
+function saveOpts(){ try{ localStorage.setItem('mhwOpts4', JSON.stringify(OPT)); }catch(_){} }
+function saveLayers(){ try{ localStorage.setItem('mhwLayers', JSON.stringify(LAYER)); }catch(_){} }
+function layerColor(l){ for(const d of LAYER_DEF) if(d[0]===l) return d[2]; return '#fff'; }
+function drawPOI(w,h){
+  const P0 = POI[S.stage]; if(!P0) return;
+  const bs = MODE==='map' ? 9 : 15, sz = Math.max(8, Math.min(26, bs*Math.sqrt(VIEW[MODE].z)));
+  for(const [l] of LAYER_DEF){
+    if(l==='small' || !LAYER[l]) continue;
+    const arr = P0[l]; if(!arr) continue;
+    const cs = l==='camp' ? sz*1.4 : sz;
+    for(const q of arr){
+      const [x,y] = P(q[0],q[1]); if(x<-20||y<-20||x>w+20||y>h+20) continue;
+      const im = poiicon(q[2]);
+      if(im){ try{ g.drawImage(im,x-cs/2,y-cs/2,cs,cs); }catch(_){} }
+      else if(l==='camp'){ g.font=Math.round(cs*1.1)+'px sans-serif'; g.textAlign='center'; g.textBaseline='middle'; g.fillText('⛺',x,y); g.textBaseline='alphabetic'; }
+      else { g.fillStyle=layerColor(l); g.strokeStyle='#000'; g.lineWidth=1; g.beginPath(); g.arc(x,y,cs/3,0,7); g.fill(); g.stroke(); }
+    }
+  }
+  if(LAYER.small && S.small){
+    const ss = Math.max(8, Math.min(22, (MODE==='map'?8:14)*Math.sqrt(VIEW[MODE].z)));
+    for(const m of S.small){
+      const [x,y] = P(m.pos[0],m.pos[2]); if(x<-20||y<-20||x>w+20||y>h+20) continue;
+      const im = icon(m.em);
+      if(im){ g.globalAlpha=.9; try{ g.drawImage(im,x-ss/2,y-ss/2,ss,ss); }catch(_){} g.globalAlpha=1; }
+      else { g.fillStyle='#f77'; g.strokeStyle='#300'; g.lineWidth=1; g.beginPath(); g.arc(x,y,3.5,0,7); g.fill(); g.stroke(); }
+    }
+  }
+}
+
+// ---- view transform: screen = C + pan + M * (world - W0) * s ; world = (x, z), north (+z) up unless rotated ----
+let TF = null;
+function makeTF(w,h){
+  const st = S.stage, E = MAPIMG[st], A = AREAS[st]||{}, pts = Object.values(A);
+  const v = VIEW[MODE]; let M, W0, s, bx = null;
+  if(MODE==='radar'){
+    const [fx,fz] = rotFwd(), mr = MIRROR * ((OPT.rot==='camera' && OPT.cammirror) ? -1 : 1); M = [fz*mr, -fx*mr, -fx, -fz]; // [a,b,c,d]: sx=a*dx+b*dz, sy=c*dx+d*dz
+    W0 = [S.player.pos[0], S.player.pos[2]]; s = (Math.min(w,h)/2-6)/RANGE * v.z;
+  } else {
+    let x0,x1,z0,z1;
+    if(E){ [x0,x1,z0,z1] = E.b; }
+    else { const xs = pts.map(p=>p[0]).concat([S.player.pos[0]]), zs = pts.map(p=>p[1]).concat([S.player.pos[2]]); x0=Math.min(...xs)-60; x1=Math.max(...xs)+60; z0=Math.min(...zs)-60; z1=Math.max(...zs)+60; }
+    M = [1,0,0,-1]; W0 = [(x0+x1)/2, (z0+z1)/2]; s = Math.min((w-8)/(x1-x0), (h-8)/(z1-z0)) * v.z;
+  }
+  TF = { M, W0, s, cx: w/2 + v.px, cy: h/2 + v.py, w, h };
+}
+function P(x,z){ const {M,W0,s,cx,cy} = TF, dx = x-W0[0], dz = z-W0[1]; return [cx + (M[0]*dx + M[1]*dz)*s, cy + (M[2]*dx + M[3]*dz)*s]; }
+function applyTF(){ const {M,W0,s,cx,cy} = TF; g.setTransform(DPR*M[0]*s, DPR*M[2]*s, DPR*M[1]*s, DPR*M[3]*s, DPR*(cx-(M[0]*W0[0]+M[1]*W0[1])*s), DPR*(cy-(M[2]*W0[0]+M[3]*W0[1])*s)); }
+function resetTF(){ g.setTransform(DPR,0,0,DPR,0,0); }
+
+function drawWorld(w,h){
+  const st = S.stage, E = MAPIMG[st], tr = (T && T.stage===st) ? T : null, A = AREAS[st]||{};
+  const im = E && mapimg(st);
+  applyTF();
+  if(im){ g.imageSmoothingEnabled = true; g.save(); g.translate(E.b[0], E.b[3]); g.scale(1,-1); try{ g.drawImage(im, 0, 0, E.b[1]-E.b[0], E.b[3]-E.b[2]); }catch(_){} g.restore(); }
+  if(tr && LAYER.trail){ g.fillStyle = im ? 'rgba(255,255,255,.28)' : '#16303c'; const cell = tr.cell, mn = 2/TF.s; const sz = Math.max(cell, mn); for(const q of tr.cells){ g.fillRect(q[0]*cell - sz/2, q[1]*cell - sz/2, sz, sz); } }
+  resetTF();
+  g.font='bold 11px sans-serif'; g.textAlign='center'; g.fillStyle='#fff'; g.strokeStyle='rgba(0,0,0,.85)'; g.lineWidth=3;
+  for(const [n,p] of Object.entries(A)){ const [x,y] = P(p[0],p[1]); if(x<-20||y<-20||x>w+20||y>h+20) continue; g.strokeText(n,x,y+4); g.fillText(n,x,y+4); }
+  drawPOI(w,h);
+  const R = Math.min(w,h)/2-6, ccx = w/2, ccy = h/2;
+  for(const m of (S.monsters||[])){
+    let [x,y] = P(m.pos[0], m.pos[2]); let edge = false;
+    if(MODE==='radar' && VIEW.radar.px===0 && VIEW.radar.py===0){ const dx=x-ccx, dy=y-ccy, d=Math.hypot(dx,dy); if(d>R){ x=ccx+dx*R/d; y=ccy+dy*R/d; edge=true; } }
+    monsterIcon(m,x,y,edge);
+  }
+  const [fx,fz] = facing(), [px,py] = P(S.player.pos[0], S.player.pos[2]);
+  const sx = TF.M[0]*fx + TF.M[1]*fz, sy = TF.M[2]*fx + TF.M[3]*fz, ang = Math.atan2(sx, -sy);   // player heading as seen on screen
+  g.save(); g.translate(px,py); g.rotate(ang); g.fillStyle='#4df'; g.strokeStyle='#012'; g.lineWidth=1.5;
+  g.beginPath(); g.moveTo(0,-10); g.lineTo(7,8); g.lineTo(0,4); g.lineTo(-7,8); g.closePath(); g.fill(); g.stroke(); g.restore();
+}
+
+// ---- on-screen buttons ----
+function buttons(w,h){
+  const b = 34, m = 6, x = w-b-m; let y = m;
+  return [ {k:'in',t:'+',x,y:y,w:b,h:b}, {k:'out',t:'−',x,y:y+b+4,w:b,h:b}, {k:'home',t:'⌖',x,y:y+2*(b+4),w:b,h:b}, {k:'mode',t:MODE==='radar'?'MAP':'RAD',x,y:h-b-m,w:b,h:b}, {k:'layers',t:'☰',x:m,y:h-b-m,w:b,h:b} ];
+}
+function chips(w,h){
+  const out = []; const cw = 170, ch = 26, x = 6; let y = h - 34 - 6 - 6 - ch;
+  for(let i=LAYER_DEF.length-1;i>=0;i--){ out.push({k:'layer:'+LAYER_DEF[i][0], t:LAYER_DEF[i][1], c:LAYER_DEF[i][2], x, y, w:cw, h:ch}); y -= ch+4; }
+  out.push({k:'opt:mirror', t:'Camera left/right: '+(OPT.cammirror?'swapped':'normal'), c:'#fa6', x, y, w:cw, h:ch, opt:true}); y -= ch+4;
+  out.push({k:'opt:flip', t:'Camera front/back: '+(OPT.camflip?'reversed':'normal'), c:'#fa6', x, y, w:cw, h:ch, opt:true}); y -= ch+4;
+  out.push({k:'opt:rot', t:'Turns with: '+(OPT.rot==='camera'?'camera':'player'), c:'#fa6', x, y, w:cw, h:ch, opt:true});
+  return out;
+}
+function drawButtons(w,h){
+  g.font='bold 15px sans-serif'; g.textAlign='center'; g.textBaseline='middle';
+  for(const bt of buttons(w,h)){ g.fillStyle='rgba(20,30,40,.72)'; g.strokeStyle='rgba(160,200,220,.5)'; g.lineWidth=1; g.beginPath(); g.roundRect(bt.x,bt.y,bt.w,bt.h,8); g.fill(); g.stroke(); g.fillStyle='#cfe'; if(bt.k==='mode') g.font='bold 10px sans-serif'; else g.font='bold 17px sans-serif'; g.fillText(bt.t,bt.x+bt.w/2,bt.y+bt.h/2+1); }
+  if(LAYERS_OPEN){
+    g.textAlign='left'; g.textBaseline='middle';
+    for(const c0 of chips(w,h)){ const on = c0.opt ? true : LAYER[c0.k.slice(6)]; g.fillStyle = on ? 'rgba(30,60,50,.9)' : 'rgba(20,24,30,.85)'; g.strokeStyle = on ? c0.c : 'rgba(120,130,140,.5)'; g.lineWidth=1.2; g.beginPath(); g.roundRect(c0.x,c0.y,c0.w,c0.h,7); g.fill(); g.stroke();
+      g.fillStyle = on ? c0.c : '#567'; g.beginPath(); g.arc(c0.x+12,c0.y+c0.h/2,5,0,7); g.fill(); g.fillStyle = on ? '#fff' : '#789'; g.font='12px sans-serif'; g.fillText(c0.t,c0.x+24,c0.y+c0.h/2+1); }
+  }
+  g.textBaseline='alphabetic';
+}
+
+function drawObjective(w,h){
+  const q = S && S.quest; if(!q || !q.active) return;
+  const name = q.name && !/^<|^\{/.test(q.name) ? q.name : (q.target_em || '');
+  const verb = q.capture ? 'Capture' : q.kill ? 'Hunt' : 'Objective';
+  let txt = verb + (name ? ': '+name : '');
+  if(q.text && q.text.length < 48 && !/^<|^\{|^app\./.test(q.text) && !name) txt = q.text;
+  g.font='bold 11px sans-serif'; g.textAlign='center'; g.textBaseline='middle';
+  const tw = Math.min(w-120, g.measureText(txt).width + 22), x = w/2 - tw/2, y = 6;
+  g.fillStyle='rgba(20,30,40,.78)'; g.strokeStyle='rgba(255,208,64,.6)'; g.lineWidth=1; g.beginPath(); g.roundRect(x,y,tw,20,10); g.fill(); g.stroke();
+  g.fillStyle='#ffe38a'; g.fillText(txt, w/2, y+10.5, tw-12); g.textBaseline='alphabetic';
+}
+function frame(){
+  const now = performance.now(), dt = Math.min(0.1, Math.max(0.001, (now-lastT)/1000)); lastT = now; FPS = FPS*0.9 + (1/dt)*0.1;
+  DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+  const w = c.clientWidth, h = c.clientHeight;
+  if(c.width !== Math.round(w*DPR) || c.height !== Math.round(h*DPR)){ c.width = Math.round(w*DPR); c.height = Math.round(h*DPR); }
+  resetTF(); g.clearRect(0,0,w,h);
+  if(RAW && RAW.player) smooth(dt);
+  if(!S||!S.player){ g.fillStyle='#678'; g.font='12px sans-serif'; g.textAlign='center'; g.fillText('waiting for game…',w/2,h/2); return; }
+  makeTF(w,h);
+  if(MODE==='radar'){
+    const R = Math.min(w,h)/2-6;
+    g.save(); g.beginPath(); g.arc(w/2,h/2,R,0,7); g.clip();
+    g.fillStyle='#0b0f14'; g.fillRect(0,0,w,h);
+    drawWorld(w,h);
+    g.restore();
+    g.strokeStyle='#1e3a4a'; g.lineWidth=2; g.beginPath(); g.arc(w/2,h/2,R,0,7); g.stroke();
+    // redraw monsters/player on top of the clip (edge pins sit on the ring)
+  } else drawWorld(w,h);
+  g.fillStyle='#789'; g.font='10px sans-serif'; g.textAlign='left'; g.fillText(S.stage+' · '+(MODE==='radar'?'radar':'map')+' · x'+VIEW[MODE].z.toFixed(1),6,12);
+  drawObjective(w,h);
+  if(RAW && RAW.warn && Object.keys(RAW.warn).length){ g.font='10px sans-serif'; g.textAlign='left'; g.fillStyle='#e0a060'; g.fillText('⚠ game data unavailable: '+Object.keys(RAW.warn).join(', '), 6, 24); }
+  drawButtons(w,h);
+}
+function draw(){ requestAnimationFrame(draw); try{ frame(); }catch(e){ resetTF(); g.fillStyle='#f66'; g.font='11px sans-serif'; g.textAlign='left'; g.fillText(String(e).slice(0,70),6,14); } }
+draw();
+
+// ---- touch / mouse: drag = pan, pinch / wheel = zoom, tap = buttons ----
+const ptrs = new Map(); let tapInfo = null, pinch0 = null;
+function zoomAt(f, qx, qy){
+  const v = VIEW[MODE]; const nz = Math.min(14, Math.max(0.4, v.z*f)); f = nz/v.z; if(f===1) return;
+  const cx = c.clientWidth/2, cy = c.clientHeight/2;
+  v.px = (qx-cx) - ((qx-cx) - v.px)*f; v.py = (qy-cy) - ((qy-cy) - v.py)*f; v.z = nz;
+}
+function pos(e){ const r = c.getBoundingClientRect(); return [e.clientX-r.left, e.clientY-r.top]; }
+c.addEventListener('pointerdown', e=>{
+  e.preventDefault(); try{ c.setPointerCapture(e.pointerId); }catch(_){}
+  const [x,y] = pos(e); ptrs.set(e.pointerId,{x,y});
+  tapInfo = ptrs.size===1 ? {x,y,t:Date.now(),moved:false} : null;
+  if(ptrs.size===2){ const [a,b] = [...ptrs.values()]; pinch0 = {d:Math.hypot(a.x-b.x,a.y-b.y)}; }
+});
+c.addEventListener('pointermove', e=>{
+  const p = ptrs.get(e.pointerId); if(!p) return; e.preventDefault();
+  const [x,y] = pos(e), dx = x-p.x, dy = y-p.y; p.x = x; p.y = y;
+  if(ptrs.size===1){
+    if(tapInfo && !tapInfo.moved && Math.hypot(x-tapInfo.x,y-tapInfo.y) > 8) tapInfo.moved = true;
+    if(tapInfo && tapInfo.moved){ VIEW[MODE].px += dx; VIEW[MODE].py += dy; }
+  } else if(ptrs.size===2 && pinch0){
+    const [a,b] = [...ptrs.values()], d = Math.hypot(a.x-b.x,a.y-b.y);
+    if(pinch0.d>0) zoomAt(d/pinch0.d, (a.x+b.x)/2, (a.y+b.y)/2); pinch0.d = d;
+    VIEW[MODE].px += dx/2; VIEW[MODE].py += dy/2;
+  }
+});
+function up(e){
+  const had = ptrs.delete(e.pointerId); if(!had) return;
+  if(ptrs.size<2) pinch0 = null;
+  if(tapInfo && !tapInfo.moved && Date.now()-tapInfo.t < 500 && ptrs.size===0){
+    const [x,y] = [tapInfo.x,tapInfo.y]; let hit = null;
+    const hw = c.clientWidth, hh = c.clientHeight;
+    for(const bt of buttons(hw,hh)) if(x>=bt.x&&x<=bt.x+bt.w&&y>=bt.y&&y<=bt.y+bt.h) hit = bt.k;
+    if(!hit && LAYERS_OPEN) for(const c0 of chips(hw,hh)) if(x>=c0.x&&x<=c0.x+c0.w&&y>=c0.y&&y<=c0.y+c0.h) hit = c0.k;
+    const cx = c.clientWidth/2, cy = c.clientHeight/2;
+    if(hit==='in') zoomAt(1.4,cx,cy); else if(hit==='out') zoomAt(1/1.4,cx,cy);
+    else if(hit==='home') Object.assign(VIEW[MODE],{z:1,px:0,py:0});
+    else if(hit==='mode') MODE = MODE==='radar'?'map':'radar';
+    else if(hit==='layers') LAYERS_OPEN = !LAYERS_OPEN;
+    else if(hit==='opt:mirror'){ OPT.cammirror = !OPT.cammirror; saveOpts(); }
+    else if(hit==='opt:flip'){ OPT.camflip = !OPT.camflip; saveOpts(); }
+    else if(hit==='opt:rot'){ OPT.rot = OPT.rot==='camera' ? 'player' : 'camera'; saveOpts(); }
+    else if(hit && hit.startsWith('layer:')){ const k = hit.slice(6); LAYER[k] = !LAYER[k]; saveLayers(); }
+    else if(LAYERS_OPEN) LAYERS_OPEN = false;
+    else MODE = MODE==='radar'?'map':'radar';          // tap anywhere else also switches
+  }
+  if(ptrs.size===0) tapInfo = null;
+}
+c.addEventListener('pointerup', up); c.addEventListener('pointercancel', e=>{ tapInfo = null; up(e); });
+c.addEventListener('wheel', e=>{ e.preventDefault(); const [x,y] = pos(e); zoomAt(e.deltaY<0?1.2:1/1.2,x,y); }, {passive:false});
+</script>
